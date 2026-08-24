@@ -1,0 +1,620 @@
+# SONEYBUN — Descent Protocol
+
+A 3D action roguelike in the vein of *Risk of Rain 2*. Kill things, take their gold, spend it
+on chests, and try to out-scale a difficulty curve that never stops climbing. When the run
+ends — and it will — you are paid in **Echoes**, a currency that permanently widens the item
+pool and unlocks new weapons for every run after.
+
+Built with [three.js](https://threejs.org/) and plain ES modules. **No build step, no
+bundler, no external assets** — every character, weapon and prop is assembled from
+primitives at runtime, every texture is painted onto a canvas at load, and every sound,
+including the score, is synthesised by the Web Audio API as it plays. Nothing in the
+repository is a binary.
+
+---
+
+## Running it
+
+```bash
+npm start          # serves on http://localhost:8080, and hosts co-op on the same port
+```
+
+That is a zero-dependency static server (`tools/serve.js`) with a WebSocket room relay
+(`tools/relay.js`) riding on the same port. On start it prints your LAN address as well as
+localhost — that is the one to give friends. Any static server works for solo play; the game
+needs one only because ES modules can't load over `file://`.
+
+```bash
+npm run check      # parses every module, and lints for the bugs a parser cannot see
+```
+
+The lint is short and specific. `Object3D.add` returns the **parent**, so
+`group.add(mesh).rotation.z = x` rotates the whole group — an idiom that reads exactly like
+the thing it is not, and which has shipped three separate times here: once it put a
+character's head inside its own torso, once it rolled every rifle-family weapon ninety degrees
+onto its side, and once it displaced a chest lid. It parses, it type-checks, and it is never
+correct, so `check.js` greps for it.
+
+Requires a browser with WebGL2. No install step: `three` is vendored in `vendor/`.
+
+### In VS Code
+
+Open the folder and press **F5**. The bundled launch config starts the dev server as a
+background task and opens the game in Chrome (there is an Edge variant too) — nothing to
+configure. `Ctrl/Cmd+Shift+B`-style task running also works: **Terminal → Run Task** offers
+`serve` and `check`, with `check` wired as the default test task.
+
+For IntelliSense on `import * as THREE from 'three'`, run `npm install` once. That pulls
+`@types/three` — an **editor-only** dependency; the game still loads the vendored copy at
+runtime via the importmap in `index.html`, so the types never ship and never affect the
+build. `jsconfig.json` sets the language service to ES2022 modules with `checkJs` off, so
+you get completion and signature help without the editor red-underlining idiomatic JS.
+
+The recommended-extensions prompt suggests Live Server, which is a fine alternative to
+`npm start` — right-click `index.html` → *Open with Live Server*. Do not open `index.html`
+directly from the file system: ES modules and the importmap need an HTTP origin.
+
+---
+
+## Controls
+
+Every one of these is rebindable from **Settings → Controls**, onto keys *or* mouse buttons —
+they share one code namespace, so an ability can live on a thumb button without anything
+downstream knowing the difference. The defaults:
+
+| Key | Action |
+| --- | --- |
+| `W` `A` `S` `D` | Move — **relative to the camera**, not to the character |
+| Mouse | Look (click the canvas to capture the pointer) |
+| Left click | Primary attack |
+| `Q` | Weapon secondary — **hold to charge** on weapons that support it |
+| `Shift` | Utility ability (character-specific) |
+| `R` | Special ability (character-specific) |
+| Right click | Aim — pulls the camera in and narrows the field of view |
+| `Space` | Jump (double jump with Gravity Boots) |
+| `E` | Interact — chests, shrines, eggs, the Beacon, the rift |
+| `Enter` | Chat, and the run log |
+| `Esc` | Pause (in co-op this frees your mouse; the world keeps running) |
+
+### The character
+
+The weapon is held by the grip, in the hand, and the hand goes where the weapon goes: the
+glove is parented into the weapon mount, so however the barrel turns to track the crosshair,
+the fingers turn with it. The aim is clamped to a cone around the forearm, so a body facing
+its travel direction while the camera looks elsewhere can never end up presenting a gun
+pointing somewhere the arm plainly is not.
+
+Elbows bend forwards and knees bend backwards, which sounds like it should not need saying.
+Both were positive rotations about the same axis, so both bent the same way and one of them
+was wrong — most visible with the weapon lowered, where the hands ended up behind the hips.
+The hips are also set wider than they were, with a few degrees of splay, because at the old
+width the two boots were seven centimetres apart and every walk cycle looked like the knees
+were being pressed together.
+
+### The camera is not bolted to the character
+
+Look direction and body facing are two separate quantities. The mouse drives the camera and
+nothing else; the character turns to face **wherever it is travelling** while you are simply
+running around, and snaps to the camera only when the weapon needs to be pointed at the
+crosshair — firing, aiming, charging, or an ability. So you can sprint one way and watch
+another, and the legs tell you which: a run, a backpedal and a side-step are three different
+gaits blended by the travel direction in the body's own frame, sharing one clock so a
+diagonal is a continuous gait changing shape rather than a crossfade.
+
+Looking steeply up is a supported move. A boom is a rigid arm — swing it up and the far end
+goes *down*, which on a character standing on the ground meant straight into the floor. The
+pivot now rises with the pitch and the arm shortens against the terrain underneath it, so the
+camera stays on the boom the whole way to 74° and the crosshair keeps working.
+
+---
+
+## How a run works
+
+**Kill → gold → chests → items.** Enemies drop gold that homes to you a moment after they
+die. Chests are scattered around each arena and cost gold to open; each gives one item.
+Items **stack** — every copy strengthens the effect, with no cap.
+
+**Eight things to walk up to.** Three chest tiers and a shrine take gold for a roll. The other
+four each ask for something else entirely:
+
+| Device | Costs | Gives |
+| --- | --- | --- |
+| Blood Altar | 35% of your maximum health | A guaranteed Uncommon-or-better. No gold involved. |
+| Cursed Cache | Nothing | An item, and an ambush of five with an elite in it. |
+| Pattern Duplicator | Gold, above a Large chest | +1 stack of an item you already carry, weighted to what you have most of. |
+| Scrap Forge | Two Common items | One better one. Twice per stage. |
+
+Each has its own silhouette, because the point of four more devices is that you decide which
+one to cross the arena for before you are close enough to read the prompt.
+
+**Prices are fixed for the length of a stage.** Everything buyable is priced once, when the
+stage is built, from the difficulty coefficient at that moment — and does not move again until
+you descend. The number on the prompt when you walk past a chest is what it will still cost
+when you come back with the gold for it. Eggs are priced as a clutch, so the second egg on a
+stage is dearer than the first and says so up front, rather than repricing itself behind you
+once you have bought one.
+
+**Difficulty is a function of time.** A coefficient rises continuously from the first second
+and steps up each stage:
+
+```
+difficulty = (1 + 0.30 × minutes) × 1.14 ^ stagesCleared × modeMultiplier
+```
+
+It feeds enemy health and damage, gold values, the price list each stage is built with, and
+the rate at which the spawn director earns credits — so surviving longer is uniformly harder, not harder along
+one axis. The named tiers (Easy → Medium → Hard → Very Hard → Insane → Impossible →
+Cataclysm → Oblivion) are just labels on that one number, shown as a meter that only ever
+goes up.
+
+Roughly what that means in practice:
+
+| Elapsed | Stages | Coefficient | Tier | Husk HP | Husk damage |
+| --- | --- | --- | --- | --- | --- |
+| 0:00 | 0 | ×1.00 | Easy | 60 | 9 |
+| 5:00 | 0 | ×2.50 | Medium | 143 | 16 |
+| 10:00 | 1 | ×4.56 | Hard | 257 | 24 |
+| 20:00 | 3 | ×10.4 | Insane | 577 | 50 |
+| 30:00 | 5 | ×19.3 | Cataclysm | 1068 | 88 |
+
+**The Beacon is a decision, not a formality.** Each arena contains one. Activating it starts
+a ~42-second charge that advances *only while you stand inside the ring*, and summons a
+guardian. Survive both and the way down opens: a fresh arena, a higher baseline, richer
+gold. You may instead ignore it and farm — but the clock keeps running either way, so
+farming is never free.
+
+**Death pays out.** Echoes are awarded mostly for time survived, plus stages cleared, bosses
+killed, and how deep into the ramp you got. Spend them in the **Sanctum**. Unlocking an item
+does not give it to you; it makes it *findable*, so a larger pool means more variety rather
+than more power per chest.
+
+---
+
+## Co-op
+
+Up to eight of you, one arena.
+
+1. One person runs `npm start` and opens **Co-op** from the main menu, then **Open a Lobby**.
+   The screen shows a four-letter code and the address of their machine.
+2. Everyone else opens *that address* in a browser — not their own localhost — goes to
+   **Co-op**, types the code, and hits **Join**.
+3. The host presses **Launch Descent** when the party is full.
+
+Over the internet rather than a LAN, the host needs port 8080 reachable: forward it on the
+router, or point a tunnel (`ssh -R`, `cloudflared`, `ngrok`, anything) at it and hand out the
+tunnel's address instead.
+
+**What is shared:** the arena, the director, the enemies, the bosses, the chests and the
+beacon. **What is yours alone:** your items, your gold, your level and your pets. Gold and
+experience are paid to *everyone* on every kill, so nobody has to race to a corpse — but an
+item on the ground goes to whoever reaches it first.
+
+The party makes the run harder as well as faster: the difficulty coefficient, the spawn budget
+and the simultaneous-enemy cap all rise with the headcount, and the stages stock more chests
+and more eggs to match. Press **Enter** to talk — the same panel logs who picked up what.
+
+Going down is not the end of your run. You keep watching, teammates see a DOWN marker over
+your body, and standing on you for five seconds brings you back at 45% health. Everyone still
+down gets up when the party descends. The run ends only when the last of you falls.
+
+The host's machine owns the world, so if they leave, the session ends for everyone.
+
+---
+
+## Content
+
+**4 characters.** A character sets your stats and both signature abilities; weapons stay
+independent, so the character decides how you move and commit while the weapon decides how
+you shoot.
+
+| Character | Identity | Utility (Shift) | Special (R) |
+| --- | --- | --- | --- |
+| Vanguard | Balanced baseline — 115 HP, no sharp edges | Combat Roll | Overclock |
+| Unloader | Heavy exosuit, 165 HP, slow but armoured | **Grapple Gun** | **Overcharged Fist** |
+| Wraith | Glass cannon — 88 HP, negative armour, double jump | Blink | Umbral Volley |
+| Bulwark | 200 HP and 16 armour, walks slowly at the problem | Shield Charge | Bastion |
+
+**Unloader** is the combo character. The grapple anchors to terrain *or* enemies and reels
+you in at 40 u/s, and — critically — it hands that momentum back on release instead of
+zeroing it. Overcharged Fist then spends it: damage scales from 450% standing to 1800% at
+full tilt. Measured, that is 38 damage from a standstill against 210 at speed, so the loop is
+grapple → arrive fast → punch, exactly as intended.
+
+**Four pet species.** Eggs sit out in every stage beside the chests, and each one says what is
+inside before you pay for it. There is no cap on how many you keep — the limit is how many
+eggs a stage puts out and the price of the next one, which climbs with every pet you own.
+
+| Pet | Role | Measured |
+| --- | --- | --- |
+| 🦎 Brood Lizard | Homing fire that bursts and burns | 6.3 dps |
+| 🪲 Cinder Beetle | Charges in and gores. Tough | 8.0 dps |
+| ✨ Spark Wisp | Constant fire, arcs to a second target, made of paper | 4.9 dps |
+| 🐢 Aegis Shell | Barely scratches anything; pulses barrier onto the party | 1.7 dps, +17% barrier |
+
+None of them have stats of their own — health, damage, speed and attack rate all read from
+*your* current stats every frame, and their hits resolve through the same `damageEnemy` path
+yours do, so your crit, your damage modifiers, your lifesteal and your on-hit items all fire
+from their attacks. Every second item you pick up shows up on their backs. Dropping one to
+zero curls it back into an egg for fifteen seconds rather than deleting a purchase you made
+three stages ago.
+
+**An ending, if you want one.** From stage 5, clearing a stage tears a rift open beside the
+Beacon. Through it is the Null Sanctum and the Null Sovereign — no chests, no eggs, no way
+back, and a boss that changes how it fights twice on the way down. Beating it finishes the run
+as a win. Ignoring it is a perfectly good answer; the stages keep going forever.
+
+**81 items** across five rarities — 49 available from the start, 32 unlockable. Every item
+draws its own icon procedurally from a shape library, so all 81 are distinguishable on the
+ground before you touch them, and the same art appears in the HUD, the pickup card, the
+Sanctum and the Codex:
+
+| Rarity | Total | Unlocked on a fresh profile | Chest odds | Echo cost |
+| --- | --- | --- | --- | --- |
+| Common | 19 | 19 | 74% | 40 |
+| Uncommon | 18 | 18 | 20% | 110 |
+| Rare | 17 | 6 | 4.7% | 240 |
+| Epic | 15 | 4 | 1.1% | 480 |
+| Legendary | 12 | 2 | 0.3% | 900 |
+
+Every tier is reachable from the very first run — a new account can find a Legendary. The
+Sanctum widens the pool rather than gating entry to it, which is the difference between a
+progression system and a paywall made of time. And if you would rather not have the campaign
+at all, **Settings → Game** hands over every item, weapon and character in one click.
+
+Large chests never roll Common — paying the premium guarantees at least an Uncommon, and
+Legendary chests start at Rare. Each table carries a rarity floor that the "nothing of that
+tier is unlocked yet" fallback cannot drop below, so an expensive chest can never quietly
+hand back a white item. **Fortune Clover** rerolls every rarity roll and keeps the better
+result.
+
+**8 weapons**, one starting and seven unlockable, each with a distinct primary and secondary.
+They are deliberately tuned to near-identical single-target DPS (~64–84 at base damage) so
+the choice is about *how* you fight, not which is strongest:
+
+| Weapon | Identity | Secondary |
+| --- | --- | --- |
+| MK-4 Sidearm | Balanced hitscan, full 1.0 proc coefficient | Focused Shot — chargeable piercing round |
+| Breach Scattergun | 10 pellets, brutal up close | Concussive Blast — knockback, and a self-launch |
+| Arc Emitter | Chains through 3 extra targets | Overload Sphere — drifting orb that zaps an area |
+| Rivet Driver | 13/s, pierces 2 | Harpoon — drags a target to you and chills it |
+| Seeker Launcher | Homing explosive arcs | Cluster Barrage — 9 mortars on your aim point |
+| Photon Lance | Beam that ramps to 3× on a held target | Prism Burst — discharge stored heat |
+| Void Reaper | Melee arcs with built-in lifesteal | Blink Slash — phase 14m, cutting the path |
+| Sundered Gauntlets | Punches at ~3m; anything hit **detonates** | Ground Slam — drive into the floor, scaled by the fall |
+
+**Sundered Gauntlets** is the one weapon with no range at all. The punch carries you into the
+swing, and a connecting hit detonates the target for a further 120% in five metres, so it
+gets better the worse your position is. Ground Slam drives you straight down and lets the
+floor do the rest — damage and radius scale with how far you fell to get there, up to double,
+which makes it one idea with the jump rather than a second button.
+
+**13 enemy types** (7 regulars, 6 bosses) with melee, ranged, flying, charging and artillery
+behaviours, plus **4 elite affixes** — Blazing, Glacial, Overcharged, Voidtouched — that
+appear once the ramp gets going and bring their own mechanics.
+
+Each arena has its own shortlist of guardians and draws from it at random, so the same place
+can hand you a different fight and the fight always suits the place. The six:
+
+| Boss | The problem it sets |
+| --- | --- |
+| The Colossus | Slams and boulder volleys. A wall that walks. |
+| Ashen Leviathan | Circles at altitude, painting the ground with cold fire. |
+| Void Harbinger | Teleports, summons, and knows you are the anomaly. |
+| **Thornmaw** | Spends half the fight underground, where you cannot hit it and it can still reach you. |
+| **The Fulgurant** | Strikes where you are *going*. Standing still is the only reliable way to be wrong. |
+| **The Ossuary Choir** | Cannot be meaningfully hurt while its choir is standing. Kill the adds. |
+
+The last three are built to be different *problems* rather than more health bars: one you
+cannot hit for half the fight, one that punishes holding a line, and one where shooting the
+health bar is the wrong play. The Choir's damage ward is shown on its lantern ring — one lit
+lantern per living chorister — so it reads without a tooltip.
+
+**9 arena themes**, drawn in a different order every run, each procedurally generated and
+dressed with a low-poly prop set — grass, ferns, reeds, bushes, trees, conifers, dead trees, mushrooms,
+rocks, crystals, columns, arches, broken walls and monoliths. Stage 1 is always one of the two
+calm green ones, because the opening minutes are the tutorial. The palette darkens and the
+architecture gets taller and more ruined as you descend.
+
+Every prop's collision volume is **measured off the geometry that actually got built**, per
+variant, rather than read from a hand-written table of radii. The table could only ever be
+approximately right — a builder makes three or four randomised shapes and the scatterer then
+scales each instance again — so boulders had no collider at all, arches were solid all the
+way across, and columns stopped you a metre early. Trunks are found by scanning the vertices
+near the base; arches emit one volume per leg and leave the opening walkable.
+
+There are **nine of them**, they are **148 to 176 metres in radius** — up from a flat 78 — and
+each has the shape of its own ground, not just its own colours. A theme carries a `landform`:
+an amplitude, a wavelength, and three dials for whether the relief rolls, folds into ridges,
+or quantises into shelves.
+
+| Theme | Radius | Depth | Ground |
+| --- | --- | --- | --- |
+| Verdant Hollow | 148 | 1 | Rolling and forgiving, lifting gently toward the treeline |
+| Sunken Mire | 158 | 1 | Shallow terraced pans draining inward, thick with reeds |
+| Tidal Shelf | 162 | 2 | Metre-high shelves falling away from the middle |
+| Frozen Shelf | 170 | 3 | The smoothest relief in the game, walled in by a high rim |
+| Shattered Spires | 168 | 3 | The most vertical ground here: 2.4m plates with real drops |
+| Ashfall Basin | 155 | 4 | Falls away from the centre, hardened crests breaking through |
+| Ossuary Flats | 172 | 4 | Almost flat, and pale — the longest sightlines in the game |
+| Void Terrace | 176 | 5 | Wide plates you break line of sight behind |
+| Ember Depths | 166 | 5 | Short-wavelength ridging and deep clefts; nowhere to hold a line |
+
+**The order is different every run.** Stage one is one of the two calm green themes; after
+that a stage is drawn at random from everything deep enough to have appeared, with the
+shallowest themes dropping out again as you descend and no theme ever running back to back.
+The host draws and sends the result in the stage packet, so a co-op party always lands in the
+same place — including someone who joined halfway through.
+
+It is an analytic height function, not a baked heightmap, for two reasons: co-op replicates an
+arena from its seed alone, so the ground has to be reproducible from four bytes; and the
+physics, the camera boom and every prop placement ask "how high is the ground here" thousands
+of times a frame, which a closed form answers in a handful of trig calls. The centre is held
+flat so the plateau, the Beacon fight and every spawn sit on level ground, and so is the outer
+ring, so the boundary still meets the floor. Prop counts, structure counts and interactable
+counts all scale with the area, so a bigger arena is more stage rather than the same stage
+spread thinner: about twenty chests, three or four shrines, two or three devices and a
+handful of eggs.
+
+### There is no wall
+
+There used to be a thirty-metre brick cylinder around every arena, visible from anywhere in
+it. It answered "what stops me leaving" very clearly and every other question badly — every
+stage was visibly a room, and no amount of landform mattered when the backdrop was masonry.
+
+Two things replace it, because they are two jobs. A **backdrop** of three mountain ranges at
+two and a half to five arena radii, each washed further toward the horizon colour than the one
+in front of it, under a gradient sky and a band of haze — depth read entirely from value,
+since none of it ever moves relative to you. And a **containment field**: a hexagonal lattice
+on the boundary that is completely invisible until you are within about twenty metres, lights
+only the panels near you, and fades out again as you walk away. Nothing about the physics
+changed — a radial clamp has always been what actually stops you, and the field is purely the
+readout for it.
+
+Structures are assemblies, not slabs: columns have stepped plinths, drummed shafts and
+capitals; decks have edge lips, braced legs and collapsing railings; walls are coursed brick
+with doorways and missing blocks. All of it is **textured** from a procedural material
+library — masonry, industrial panelling, poured concrete, rock face and etched rune plate,
+each with a matching roughness map, painted onto canvases at load time.
+
+Those textures are applied with **triplanar projection**. The structures are boxes scaled to
+wildly different dimensions through an instance matrix, so ordinary UVs would smear the
+texture along whichever axis got stretched; projecting on the three world axes and blending
+by surface normal costs three samples and never stretches.
+
+Terrain massing is theme-driven, so the opening stages read as landscape (low, sparse
+structure) while the deep stages fill with tall ruins. Around 2,900 props dress the opening
+arena for roughly **30 draw calls** — every prop type is drawn from a handful of pre-built
+geometry variants through `InstancedMesh`, and the grass sways in a vertex shader so the CPU
+never touches it.
+
+---
+
+## Architecture
+
+```
+index.html            importmap + all HUD/menu markup
+styles/main.css       the entire UI
+vendor/three.module.js
+src/
+  main.js             entry point
+  game.js             orchestrator — owns the run, the world, and the frame loop
+  core/
+    config.js         every tuning constant in the game
+    engine.js         renderer, camera, lighting, adaptive quality
+    input.js          pointer lock, and actions rather than keys
+    settings.js       volumes, mouse feel, key bindings — persisted separately
+    audio.js          the entire soundtrack and every effect, synthesised
+    rng.js            seedable mulberry32 + weighted picks
+    mathx.js          clamp/damp/armor curve/proc rolls
+  data/
+    items.js          81 item descriptors
+    pets.js           the four pet species
+    itemArt.js        procedural icon recipes, one per item
+    characters.js     4 playable characters and their abilities
+    weapons.js        8 weapon descriptors
+    enemies.js        bestiary, 6 bosses, elite affixes
+  world/
+    arena.js          procedural arena, structures, scattering, collider grid
+    textures.js       procedural material library + triplanar projection
+    props.js          low-poly prop geometry, and collision measured off it
+    themes.js         9 stages: palettes, prop mixes, landforms, boss shortlists
+  entities/
+    player.js         movement, stats pipeline, third-person camera
+    characterRig.js   procedural body animation, shared by local and remote players
+    enemy.js          AI behaviours + enemy manager
+    pet.js            the four pet species and their manager
+    projectiles.js    bullets, mortars, hazards, singularities
+    interactables.js  chests, shrines, the four devices, eggs, Beacon, pickups
+    models.js         every mesh, built from primitives
+  net/
+    session.js        WebSocket transport, roster, message dispatch
+    coop.js           replication: who owns what, and what crosses the wire
+    remotePlayer.js   a teammate's body, and their stand-in in the host's sim
+  systems/
+    combat.js         weapon firing + the single damage entry point
+    inventory.js      item runtime and hook dispatch
+    director.js       difficulty coefficient + spawn director
+    loot.js           rarity rolls and chest pricing
+    physics.js        collide-and-slide, raycasts
+    fx.js             pooled particles, beams, rings, glows
+  meta/
+    save.js           localStorage profile
+    progression.js    Echo maths and the unlock catalogue
+  ui/
+    hud.js            in-run overlay and floating combat text
+    chat.js           run log and text chat
+    menus.js          menu, loadout, Sanctum, codex, records, settings, summary
+tools/
+  serve.js            dev server + co-op relay on the same port
+  relay.js            WebSocket rooms, written from scratch (no dependencies)
+  check.js            module parser
+.vscode/              launch + task config (F5 to play)
+jsconfig.json         language-service config for IntelliSense
+```
+
+Systems talk through the `Game` object rather than to each other. Two conventions carry most
+of the weight:
+
+**All enemy damage funnels through `Combat.damageEnemy`.** Crits, item damage modifiers,
+lifesteal and on-hit procs are therefore applied in exactly one place, no matter whether the
+source was a bullet, a beam, an explosion, a pet or an item. It is also the single
+point where a co-op client reports what it did to the host.
+
+**Authority in co-op is split, not centralised.** The host owns the world; every player owns
+themselves. You resolve your own hits locally and send the host the number, and when
+something hits you the host sends raw damage that *your* machine applies your armour and
+items to — so a build is only ever evaluated on the machine it lives on, and nothing you do
+waits for a round trip.
+
+**Item drops read at a glance.** Each drop billboards its own procedurally drawn icon on a
+rarity-framed plate, so you can tell a Phoenix Charm from a Glass Shard across the arena.
+Collecting one raises a card
+showing the name, rarity, category and what the item does *at its new stack count*, so a
+second copy reads as the upgrade it is rather than repeating the first pickup's numbers.
+
+**Proc coefficients.** Every hit carries one. The sidearm's is 1.0; a Rivet Driver nail is
+0.25; explosion splash is 0. On-hit items scale their trigger chance by it, so a 13/s weapon
+does not trivially out-proc a 1.4/s one.
+
+### Adding an item
+
+Items are declarative — append one object to `src/data/items.js` and it is complete:
+
+```js
+{
+  id: 'thermal_lining', name: 'Thermal Lining', rarity: 'uncommon', icon: '🧥',
+  desc: (s) => `Reduces damage taken by ${s * 4}%.`,
+  stackText: '-4% damage taken per stack',
+  stats: (s, acc) => { acc.multDamageTaken *= 1 - 0.04 * s; },
+  hooks: {
+    onKill(ctx, s, ev) { ctx.heal(2 * s); },
+  },
+}
+```
+
+`stats(stacks, acc, run)` folds passive modifiers into the stat accumulator.
+`hooks.<event>(ctx, stacks, ev)` reacts to gameplay: `onHit`, `onCrit`, `onKill`,
+`onDamaged`, `onLowHealth`, `onFatal`, `onSecondary`, `onTick`, `modifyDamage`. `ctx` is a
+stable façade (`src/systems/inventory.js`) exposing healing, area damage, chain lightning,
+buffs, internal cooldowns, timers and FX — item code never touches the game object directly,
+and a throwing hook is caught and logged rather than killing the frame.
+
+### Adding a character
+
+Append to `src/data/characters.js` with base stats, a `build` key for the model, and a
+`utility` plus `special`. Abilities receive the same combat context weapons use, extended
+with movement primitives — `dash`, `fireGrapple`, `momentumPunch`, `blink`, `homingVolley`,
+`shieldCharge`, `bastion`. Movement states live on the player (`startGrapple`,
+`startShieldCharge`) so they compose with collision and the camera correctly.
+
+### Adding a weapon
+
+Append to `src/data/weapons.js` with a `primary` and `secondary`. Damage is expressed as a
+multiplier of the player's damage stat so it scales with levels and items automatically. The
+context gives you `hitscan`, `spawnBullet`, `spawnMortar`, `cone`, `melee`, `blinkSlash` and
+`chain`.
+
+### Tuning
+
+`src/core/config.js` holds every constant worth touching: the difficulty formula, director
+credit rates, chest pricing, rarity tables, Echo payouts, player stats and camera framing.
+
+---
+
+## Sound
+
+There is not an audio file in the repository, and there is not going to be one. Everything you
+hear is built out of oscillators and filtered noise at the moment it plays, in `core/audio.js`.
+
+The reasoning is the same as for the models and the textures: the whole game is procedural, and
+a folder of `.ogg` files would be the only part of it that had to be downloaded, and the only
+part that could not be retuned by changing a number. A weapon's report is derived from its
+`model` tag, so a new weapon that reuses an existing silhouette gets a fitting sound without
+anyone authoring one.
+
+Three buses hang off the master — effects, music, UI — behind a gentle limiter, with a shared
+convolution reverb whose impulse response is synthesised decaying noise. Positional sounds are
+attenuated by distance and panned against the camera's right vector, which is enough
+spatialisation for a third-person game at a fraction of what a `PannerNode` per voice costs.
+Voices are throttled per sound name and capped at 28 at once; anything that would be inaudible
+is never synthesised at all, so a fight with forty enemies in it does not cost forty graphs.
+
+The score is a small generative engine rather than a loop. Each theme carries a root, a scale,
+a tempo and two timbre dials, so a stage change hands the same engine a different key instead
+of cutting to a different track. It is sequenced against the audio clock with a quarter-second
+lookahead, so notes land on the grid when the renderer stutters — and if the frame loop stalls
+outright, the schedule skips the gap rather than firing every missed note at once. The
+arrangement opens up with the fight: percussion arrives with the crowd, and a lead line only
+shows up when a boss is out or you are below a third health.
+
+---
+
+## Settings
+
+`Settings` is reachable from the main menu and from the pause panel, and everything on it
+writes through immediately — there is no Apply button, because a volume slider you have to
+confirm is a volume slider you cannot hear yourself adjusting.
+
+- **Audio** — master, effects and music, plus a mute.
+- **Controls** — every action, rebindable onto keys or mouse buttons, two slots each. Binding a
+  key that is already in use takes it from whatever had it; the robbed action is shown as
+  unbound in red rather than silently losing a slot. Plus mouse sensitivity, a separate
+  multiplier that applies only while aiming, and inverted look.
+- **Game** — screen shake (down to zero, which changes nothing else), how hard the body snaps
+  back to the camera, and a button that unlocks every item, weapon and character at once.
+
+Settings live under their own localStorage key, apart from the profile. Wiping your progress
+should not reset your mouse sensitivity, and a profile carried between browsers should not
+drag someone else's controls along with it.
+
+---
+
+## Performance
+
+Roughly 150 draw calls and 75k triangles for a fully dressed arena, with all scenery batched
+into `InstancedMesh` and the simulation costing about **1.2 ms per frame with 40 active
+enemies**. Three things matter more than the totals:
+
+**Shader programs stay flat.** three.js bakes the visible light count into every material's
+shader, so toggling `visible` on a `PointLight` invalidates and recompiles the program for
+every material in the scene. Explosions did that several times a second — the program count
+climbed past 110 and frames cost hundreds of milliseconds. Dynamic lights are now allocated
+once and animated to zero intensity instead, and projectile/hazard materials are pooled by
+colour rather than constructed per spawn. The count now sits flat at ~20.
+
+**Effect pools draw only what is live.** Active particles, beams, rings and glows are
+compacted to the front of their instance buffers each frame and `count` is set to the number
+written, so an idle pool costs nothing. The matrices were being rewritten every frame anyway,
+so the compaction is free.
+
+**Models merge their own detail.** The detail passes pushed a chest to ~60 meshes and a husk
+to ~37; with ten chests and dozens of enemies that is over a thousand draw calls of pure
+overhead. A post-build pass collapses sibling meshes that share a material into one mesh per
+group — only ever *within* a group, never across one, so every Group the animation code
+rotates still exists and still transforms its contents. Chests went 60 → 10 meshes, enemies
+20 → 7, weapons 38 → 8, with triangle counts unchanged. A fight with 40 enemies draws in 83
+calls.
+
+**Collision queries are broadphased.** A uniform XZ grid over the arena's ~400 colliders
+serves point, box and ray queries (the last by DDA traversal). Every enemy raycasts the world
+several times a frame; linear scans made that the most expensive thing in the simulation.
+Adding the grid cut the frame cost from 3.2 ms to 0.5 ms *while* tripling the collider count,
+and it is verified against brute force — zero missed hits over 600 randomised queries.
+
+The engine also watches its own smoothed frame time and steps quality down (shadow
+resolution → shadows off → pixel ratio) when it can't hold pace, stepping back up when it
+recovers, with a hold either side so it never oscillates. The simulation clamps `dt` to
+50 ms, so a stalled frame slows time rather than teleporting the player through a wall.
+
+---
+
+## Saving
+
+Progress lives in `localStorage` under `soneybun.profile.v1`: Echoes, unlocks, equipped
+weapon, lifetime records and the Codex. If storage is unavailable the profile falls back to
+memory for the session rather than failing. **Records → Erase All Progress** wipes it
+(two clicks, deliberately).
+
+Settings live under a separate key, `soneybun.settings.v1`, and are deliberately not part of
+the profile: a profile is a record of what you have earned, settings are how the machine in
+front of you is set up, and wiping one should not touch the other.

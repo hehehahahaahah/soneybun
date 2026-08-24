@@ -1,0 +1,950 @@
+import * as THREE from 'three';
+import { PLAYER, CAMERA } from '../core/config.js';
+import { clamp, clamp01, damp, armorMultiplier, angleLerp, wrapAngle } from '../core/mathx.js';
+import { audio } from '../core/audio.js';
+import { settings } from '../core/settings.js';
+import { moveWithCollision, raycastWorld, raycastBoxes } from '../systems/physics.js';
+import { buildPlayerModel } from './models.js';
+import { createRig, updateRig, rigRecoil, rigFlinch } from './characterRig.js';
+import { characterById } from '../data/characters.js';
+
+const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _camDir = new THREE.Vector3();
+const _camWant = new THREE.Vector3();
+const _camBack = new THREE.Vector3();
+const _camPos = new THREE.Vector3();
+const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _camProbe = new THREE.Vector3();
+const _camChest = new THREE.Vector3();
+const _camSight = new THREE.Vector3();
+// Centre, then four corners of the camera's cross-section. Cheaper than a
+// sphere cast and enough that nothing trunk-width threads between them.
+const BOOM_PROBES = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
+
+const settingsTurnSnap = () => settings.data.turnSnap ?? 1;
+
+/** Fresh stat accumulator; items fold their passive modifiers into this. */
+export function freshAccumulator() {
+  return {
+    addMaxHealth: 0, multMaxHealth: 1,
+    addRegen: 0, multRegen: 1,
+    addDamage: 0, multDamage: 1,
+    multAttackSpeed: 1,
+    multMoveSpeed: 1,
+    multDamageTaken: 1,
+    addCrit: 0, addCritDamage: 0,
+    addArmor: 0,
+    multCooldown: 1,
+    multDashCooldown: 1, addDashCharges: 0,
+    addJumps: 0,
+    multGold: 1, multXp: 1,
+    addPickupRadius: 0,
+    multHealing: 1,
+    lifesteal: 0,
+    luck: 0,
+    barrierCap: 0, overhealToBarrier: false,
+    addEggs: 0, multPetDamage: 1, multPetHealth: 1, addPetVolley: 0,
+    // Fraction knocked off the price of everything on the stage.
+    priceMult: 0,
+  };
+}
+
+export class Player {
+  constructor(game, characterId) {
+    this.game = game;
+    this.char = characterById(characterId);
+    this.position = new THREE.Vector3(0, 0, 0);
+    this.velocity = new THREE.Vector3();
+    this.radius = PLAYER.radius;
+    this.height = PLAYER.height;
+
+    /* The camera and the body are two different things.
+     *
+     * `camYaw`/`camPitch` are where you are LOOKING — the mouse drives them and
+     * nothing else does. `yaw` is where the character is FACING, which follows
+     * your travel direction while you are just running around and snaps to the
+     * camera the moment you do something that needs the body pointed at what
+     * you are aiming at. That separation is the whole reason you can run one
+     * way and watch another. */
+    this.camYaw = 0;
+    this.camPitch = -0.12;
+    this.yaw = 0;
+    this.pitch = -0.12;
+    this.modelYaw = 0;
+    this.camLift = 0;
+
+    this.level = 1;
+    this.xp = 0;
+    this.xpToNext = PLAYER.xpBase;
+    this.gold = 0;
+
+    this.health = this.char.stats.health;
+    this.barrier = 0;
+    this.grounded = true;
+    this.jumpsUsed = 0;
+    this.invulnerable = 0;
+    this.dead = false;
+
+    this.dashTime = 0;
+    this.dashDir = new THREE.Vector3();
+    // Movement states driven by character abilities.
+    this.grapple = null;          // { anchor, time, enemy }
+    this.shieldCharge = null;     // { dir, time, hit:Set }
+
+    this.buffs = new Map();
+    this.statuses = new Map();
+    this.stealAffix = null;
+
+    this.timeSinceDamage = 99;
+    this.combatTimer = 0;
+    this.aiming = false;
+    this.aimBlend = 0;
+    this.rig = createRig(this.yaw);
+    // Footfalls come from the rig rather than from a timer: the gait blend
+    // changes cadence as you turn from a run into a shuffle, and a timer would
+    // drift off the feet the moment it did.
+    this.rig.onStep = (stride) => {
+      if (!this.dead) audio.footstep(this.position, stride > 0.7);
+    };
+
+    this.statsDirty = true;
+    this.stats = {};
+
+    this.model = buildPlayerModel(this.char);
+    this.model.position.copy(this.position);
+    game.engine.scene.add(this.model);
+
+    this.aimPoint = new THREE.Vector3();
+    this.chestPosition = new THREE.Vector3();
+    this.muzzlePosition = new THREE.Vector3();
+
+    this.camDistance = CAMERA.distance;
+    this._camTarget = new THREE.Vector3();
+
+    this.recomputeStats();
+    this.health = this.stats.maxHealth;
+  }
+
+  markStatsDirty() { this.statsDirty = true; }
+
+  get speedXZ() { return Math.hypot(this.velocity.x, this.velocity.z); }
+
+  // ------------------------------------------------------------------ stats
+  recomputeStats() {
+    const acc = freshAccumulator();
+    this.game.inventory.applyStats(acc);
+
+    const lvl = this.level - 1;
+    const prevMax = this.stats.maxHealth;
+    const base = this.char.stats;
+
+    const maxHealth = Math.max(1, (base.health + base.healthPerLevel * lvl + acc.addMaxHealth) * acc.multMaxHealth);
+    const damage = (base.damage + base.damagePerLevel * lvl + acc.addDamage) * acc.multDamage;
+    const regen = (base.regen + base.regenPerLevel * lvl + acc.addRegen) * acc.multRegen;
+
+    // Buffs layer on top of item stats.
+    let atkSpeed = acc.multAttackSpeed;
+    let moveMult = acc.multMoveSpeed;
+    let damageMult = 1;
+    let damageTakenMult = acc.multDamageTaken;
+
+    /* Generic item buffs.
+     *
+     * The named buffs below are character abilities, and each of them does
+     * something bespoke enough to be worth writing out. Items only ever want a
+     * temporary multiplier on one of four numbers, and making this function
+     * learn the name of every item that grants one does not scale — so a buff
+     * carrying `extra.stat` folds itself in and nothing here needs updating
+     * when the next one is written. */
+    for (const b of this.buffs.values()) {
+      const stat = b.extra?.stat;
+      if (!stat) continue;
+      const f = 1 + b.power * b.stacks;
+      if (stat === 'attackSpeed') atkSpeed *= f;
+      else if (stat === 'moveSpeed') moveMult *= f;
+      else if (stat === 'damage') damageMult *= f;
+      else if (stat === 'damageTaken') damageTakenMult *= f;
+    }
+    const frenzy = this.buffs.get('frenzy');
+    if (frenzy) atkSpeed *= 1 + frenzy.power * frenzy.stacks;
+    const warcry = this.buffs.get('warcry');
+    if (warcry) { atkSpeed *= 1 + warcry.power; moveMult *= 1 + (warcry.extra?.move || 0); }
+    const cloak = this.buffs.get('cloak');
+    if (cloak) { moveMult *= 1.4; damageTakenMult *= 0.3; }
+    const affix = this.buffs.get('stolen_affix');
+    if (affix) { atkSpeed *= 1.15; moveMult *= 1.15; }
+    const bastion = this.buffs.get('bastion');
+    if (bastion) damageTakenMult *= 1 - bastion.power;
+
+    // Statuses
+    const chill = this.statuses.get('chill');
+    if (chill) moveMult *= 1 - (chill.data.slow ?? 0.4);
+    const suppress = this.statuses.get('suppress');
+    const healingMult = acc.multHealing * (suppress ? (suppress.data.healing ?? 0.4) : 1);
+
+    this.stats = {
+      maxHealth,
+      damage: damage * damageMult,
+      regen,
+      attackSpeed: atkSpeed,
+      moveSpeed: base.moveSpeed * moveMult,
+      crit: clamp(base.crit + acc.addCrit, 0, 1),
+      critDamage: PLAYER.baseCritDamage + acc.addCritDamage,
+      armor: base.armor + acc.addArmor,
+      cooldownMult: this.buffs.has('overclock') ? 0 : acc.multCooldown,
+      dashCooldownMult: acc.multDashCooldown,
+      maxDashCharges: 1 + acc.addDashCharges,
+      maxJumps: base.jumps + acc.addJumps,
+      goldMult: acc.multGold,
+      xpMult: acc.multXp,
+      pickupRadius: PLAYER.pickupRadius + acc.addPickupRadius,
+      healingMult,
+      lifesteal: acc.lifesteal,
+      luck: acc.luck,
+      barrierCap: acc.barrierCap,
+      overhealToBarrier: acc.overhealToBarrier,
+      damageTakenMult,
+      priceMult: acc.priceMult,
+      extraEggs: acc.addEggs,
+      petDamageMult: acc.multPetDamage,
+      petHealthMult: acc.multPetHealth,
+      petVolley: acc.addPetVolley,
+    };
+
+    // Gaining max health from items grants the difference, matching genre convention.
+    if (prevMax !== undefined && maxHealth > prevMax) this.health += maxHealth - prevMax;
+    this.health = clamp(this.health, 0, maxHealth);
+    this.statsDirty = false;
+  }
+
+  // ------------------------------------------------------------------ xp / level
+  addXp(amount) {
+    if (this.dead) return;
+    this.xp += amount * this.stats.xpMult;
+    let leveled = false;
+    while (this.xp >= this.xpToNext) {
+      this.xp -= this.xpToNext;
+      this.level++;
+      this.xpToNext = Math.round(PLAYER.xpBase * Math.pow(PLAYER.xpGrowth, this.level - 1));
+      leveled = true;
+    }
+    if (leveled) {
+      const before = this.stats.maxHealth;
+      this.recomputeStats();
+      this.health += this.stats.maxHealth - before;
+      this.game.fx.levelUp(this.position);
+      this.game.ui.toast(`LEVEL ${this.level}`, '#57b7ff');
+      this.game.ui.flashCrosshair('kill');
+    }
+  }
+
+  addGold(amount) {
+    const g = Math.max(1, Math.round(amount * this.stats.goldMult));
+    this.gold += g;
+    this.game.run.goldEarned += g;
+    this.game.ui.pulseGold();
+    return g;
+  }
+
+  spendGold(amount) {
+    if (this.gold < amount) return false;
+    this.gold -= amount;
+    return true;
+  }
+
+  // ------------------------------------------------------------------ health
+  heal(amount, source = null, silent = false) {
+    if (this.dead || amount <= 0) return 0;
+    const eff = amount * this.stats.healingMult;
+    const before = this.health;
+    this.health = Math.min(this.stats.maxHealth, this.health + eff);
+    const healed = this.health - before;
+    const overflow = eff - healed;
+    if (overflow > 0 && this.stats.overhealToBarrier) {
+      const cap = this.stats.maxHealth * this.stats.barrierCap;
+      this.barrier = Math.min(cap, this.barrier + overflow);
+    }
+    if (healed > 0.5 && !silent) this.game.ui.healNumber(this.position, healed);
+    if (healed > 0.5) this.game.ui.flashHeal();
+    return healed;
+  }
+
+  grantBarrier(amount) {
+    const cap = this.stats.maxHealth * Math.max(0.25, this.stats.barrierCap);
+    this.barrier = Math.min(cap, this.barrier + amount);
+  }
+
+  takeDamage(amount, opts = {}) {
+    if (this.dead || this.invulnerable > 0) return 0;
+    if (this.dashTime > 0 && this.dashIFrames > 0) return 0;
+
+    let dmg = amount * this.stats.damageTakenMult * armorMultiplier(this.stats.armor);
+    dmg = this.game.inventory.modifyIncoming({ amount: dmg, source: opts.source, raw: amount });
+    if (dmg <= 0) return 0;
+
+    // Barrier absorbs first.
+    if (this.barrier > 0) {
+      const absorbed = Math.min(this.barrier, dmg);
+      this.barrier -= absorbed;
+      dmg -= absorbed;
+    }
+
+    if (dmg > 0) this.health -= dmg;
+    this.timeSinceDamage = 0;
+    this.combatTimer = 5;
+    rigFlinch(this.rig, Math.min(1, 0.4 + dmg / Math.max(1, this.stats.maxHealth) * 2.2));
+    this.game.ui.playerDamageNumber(dmg);
+    audio.playerHurt(Math.min(1, dmg / (this.stats.maxHealth * 0.3)));
+    this.game.ui.flashHurt(Math.min(1, dmg / (this.stats.maxHealth * 0.22)));
+    this.game.engine.addShake(Math.min(0.34, 0.06 + dmg / this.stats.maxHealth * 0.9));
+    this.game.inventory.trigger('onDamaged', { amount: dmg, source: opts.source });
+
+    const hpFrac = this.health / this.stats.maxHealth;
+    if (hpFrac <= 0.25 && hpFrac > 0) this.game.inventory.trigger('onLowHealth', {});
+
+    if (this.health <= 0) {
+      // Items get a chance to prevent lethal damage.
+      const prevented = this.game.inventory.triggerFatal();
+      if (!prevented) this.die(opts.source);
+    }
+    return dmg;
+  }
+
+  die(source) {
+    if (this.dead) return;
+    this.dead = true;
+    this.health = 0;
+    this.game.fx.deathBurst(this.chestPosition, 0xff4d5e, 2.2);
+    this.game.engine.addShake(1.4);
+    this.game.onPlayerDeath(source);
+  }
+
+  // ------------------------------------------------------------------ buffs & statuses
+  addBuff(id, duration, power, maxStacks = 1, label = '', extra = null) {
+    const cur = this.buffs.get(id);
+    if (cur) {
+      cur.time = Math.max(cur.time, duration);
+      cur.stacks = Math.min(maxStacks, cur.stacks + 1);
+      cur.power = power;
+      cur.extra = extra ?? cur.extra;
+    } else {
+      this.buffs.set(id, { time: duration, power, stacks: 1, label, extra, maxStacks });
+    }
+    this.statsDirty = true;
+  }
+
+  applyStatus(id, duration, data = {}) {
+    const cur = this.statuses.get(id);
+    if (cur) { cur.time = Math.max(cur.time, duration); cur.data = { ...cur.data, ...data }; }
+    else this.statuses.set(id, { time: duration, data });
+    this.statsDirty = true;
+  }
+
+  _updateTimers(dt) {
+    let dirty = false;
+    for (const [id, b] of this.buffs) {
+      b.time -= dt;
+      if (b.time <= 0) { this.buffs.delete(id); dirty = true; }
+    }
+    for (const [id, s] of this.statuses) {
+      s.time -= dt;
+      if (id === 'burn' && s.data.dps) this.takeDamage(s.data.dps * dt, { source: 'Burning', dot: true });
+      if (s.time <= 0) { this.statuses.delete(id); dirty = true; }
+    }
+    if (dirty) this.statsDirty = true;
+  }
+
+  // ------------------------------------------------------------------ movement
+  update(dt, input, world) {
+    if (this.statsDirty) this.recomputeStats();
+    this._lastInput = input;
+    this._updateTimers(dt);
+
+    this.timeSinceDamage += dt;
+    this.combatTimer = Math.max(0, this.combatTimer - dt);
+    this.invulnerable = Math.max(0, this.invulnerable - dt);
+    this.dashIFrames = Math.max(0, (this.dashIFrames || 0) - dt);
+    if (this.shieldCharge) this.dashIFrames = Math.max(this.dashIFrames, 0.05);
+
+    this.aiming = input.actionDown('aim');
+
+    // --- Look ---
+    // Looking around keeps working while you are down: in co-op that is the
+    // difference between waiting to be revived and staring at the dirt.
+    if (input.locked) {
+      const look = input.lookDelta(this.aiming);
+      const sens = CAMERA.sensitivity;
+      this.camYaw -= look.x * sens;
+      this.camPitch -= look.y * sens;
+      this.camPitch = clamp(this.camPitch, CAMERA.minPitch, CAMERA.maxPitch);
+    }
+    if (this.dead) { this._updateBodyFacing(dt, 0); this._updateModel(dt); return; }
+
+    const axis = input.moveAxis();
+    // Movement is camera-relative — W is always "away from the camera",
+    // whichever way the character happens to be facing at the time.
+    _fwd.set(Math.sin(this.camYaw), 0, Math.cos(this.camYaw));
+    // Screen-right is forward × up. For forward = (sin y, 0, cos y) that is
+    // (-cos y, 0, sin y) — the negation of this is left, which is what D used to do.
+    _right.set(-_fwd.z, 0, _fwd.x);
+    this.moveBasis = { fwd: _fwd, right: _right, axis };
+    this._updateBodyFacing(dt, Math.hypot(axis.x, axis.y));
+
+    // --- Character movement states take over from normal locomotion ---
+    if (this.dashTime > 0) { this._tickDash(dt, world); return; }
+    if (this.grapple) { this._tickGrapple(dt, world); return; }
+    if (this.shieldCharge) { this._tickShieldCharge(dt, world); return; }
+
+    // --- Horizontal acceleration ---
+    const wish = _v.set(0, 0, 0)
+      .addScaledVector(_fwd, axis.y)
+      .addScaledVector(_right, axis.x);
+    const wishLen = wish.length();
+    if (wishLen > 0.001) wish.divideScalar(wishLen);
+
+    const targetSpeed = this.stats.moveSpeed * (wishLen > 0 ? 1 : 0);
+    const accel = this.grounded ? 62 : 62 * PLAYER.airControl;
+    this.velocity.x = damp(this.velocity.x, wish.x * targetSpeed, accel / 6, dt);
+    this.velocity.z = damp(this.velocity.z, wish.z * targetSpeed, accel / 6, dt);
+
+    if (wishLen < 0.01) {
+      const fr = this.grounded ? PLAYER.groundFriction : PLAYER.airFriction;
+      this.velocity.x = damp(this.velocity.x, 0, fr, dt);
+      this.velocity.z = damp(this.velocity.z, 0, fr, dt);
+    }
+
+    // --- Jump ---
+    if (input.actionPressed('jump')) {
+      if (this.grounded) {
+        this.velocity.y = PLAYER.jumpVelocity; this.jumpsUsed = 1; this.grounded = false;
+        audio.jump(this.position);
+      } else if (this.jumpsUsed < this.stats.maxJumps) {
+        this.velocity.y = PLAYER.jumpVelocity * 0.94;
+        this.jumpsUsed++;
+        this.game.fx.ring(this.position, 0.3, 2.4, 0xb8c8ff, 0.35, 0.55);
+        audio.jump(this.position);
+      }
+    }
+
+    this.velocity.y += PLAYER.gravity * dt;
+    this.velocity.y = Math.max(this.velocity.y, -62);
+
+    _v.set(this.velocity.x * dt, this.velocity.y * dt, this.velocity.z * dt);
+    const res = moveWithCollision(this, _v, world);
+    if (res.grounded && !this.grounded) {
+      // Landing puff
+      const hard = this.velocity.y < -14;
+      if (hard) this.game.fx.ring(this.position, 0.3, 2.2, 0xffffff, 0.28, 0.3);
+      audio.land(this.position, hard);
+      this.jumpsUsed = 0;
+    }
+    this.grounded = res.grounded;
+    if (this.grounded) this.jumpsUsed = 0;
+
+    // --- Regen (ramps up out of combat) ---
+    const outOfCombat = this.combatTimer <= 0 ? 2.2 : 1;
+    this.heal(this.stats.regen * outOfCombat * dt, null, true);
+    if (this.barrier > 0) this.barrier = Math.max(0, this.barrier - this.stats.maxHealth * 0.035 * dt);
+
+    this._updateAim(world);
+    this._updateModel(dt);
+  }
+
+  /* ---------------------------------------------------------------- facing */
+  /**
+   * Where the body points, which is not where the camera points.
+   *
+   * Free running turns the character into its own travel direction, the way a
+   * person actually runs. Anything that involves the weapon — aiming, firing,
+   * a charged shot, a recent hit, an ability — pulls the body round to the
+   * camera, because the gun is locked to the crosshair and a torso facing
+   * ninety degrees off it looks like two models sharing a position.
+   *
+   * `pitch` is always the camera's: the spine leans towards whatever you are
+   * looking at whether or not the hips agree.
+   */
+  _updateBodyFacing(dt, moveAmount) {
+    this.pitch = this.camPitch;
+    if (this.dead) return;
+
+    const combat = this.aiming
+      || this.game.combat?.firing || this.game.combat?.beamActive || this.game.combat?.charging
+      || this.combatTimer > 0 || this.grapple || this.shieldCharge || this.dashTime > 0;
+
+    let target = this.camYaw;
+    let rate = CAMERA.bodyTurnCombat * (settingsTurnSnap());
+    if (!combat) {
+      const speed = this.speedXZ;
+      if (moveAmount > 0.05 && speed > 1.2) {
+        target = Math.atan2(this.velocity.x, this.velocity.z);
+        rate = CAMERA.bodyTurnFree;
+      } else {
+        // Standing still: drift back towards the camera slowly, and only once
+        // the camera has swung far enough that the pose reads as wrong.
+        const off = Math.abs(wrapAngle(this.camYaw - this.yaw));
+        if (off < 1.15) return;
+        target = this.camYaw;
+        rate = 4.5;
+      }
+    }
+    this.yaw = angleLerp(this.yaw, target, 1 - Math.exp(-rate * dt));
+  }
+
+  /* ---------------------------------------------------------------- ability movement */
+
+  /** Burst of speed along the current input direction, with optional i-frames. */
+  startDash({ speed = 26, duration = 0.2, iframes = 0.16, dir = null, sweep = null } = {}) {
+    // A dash that damages what it passes through. Optional, because most dashes
+    // are an escape and only some of them are an attack.
+    this.dashSweep = sweep ? { ...sweep, hit: new Set() } : null;
+    const basis = this.moveBasis;
+    const d = dir ? dir.clone() : new THREE.Vector3();
+    if (!dir) {
+      const { fwd, right, axis } = basis || {};
+      if (basis && (Math.abs(axis.x) > 0.01 || Math.abs(axis.y) > 0.01)) {
+        d.addScaledVector(fwd, axis.y).addScaledVector(right, axis.x).normalize();
+      } else {
+        d.set(Math.sin(this.camYaw), 0, Math.cos(this.camYaw));
+      }
+    }
+    this.dashDir.copy(d.setY(0).normalize());
+    this.dashSpeed = speed;
+    this.dashTime = duration;
+    this.dashIFrames = iframes;
+    this.velocity.y = Math.max(this.velocity.y, 0);
+    this.game.fx.ring(this.position, 0.4, 3.2, 0x8fd8ff, 0.32, 0.6);
+    audio.dash(this.position);
+    for (let i = 0; i < 8; i++) {
+      this.game.fx.spawnParticle(
+        this.chestPosition,
+        this.dashDir.clone().multiplyScalar(-6).add(
+          new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(3)),
+        { color: 0x8fd8ff, size: 0.16, life: 0.32, gravity: -2 },
+      );
+    }
+  }
+
+  _tickDash(dt, world) {
+    this.dashTime -= dt;
+    _v.copy(this.dashDir).multiplyScalar(this.dashSpeed * dt);
+    _v.y = this.velocity.y * dt * 0.25;
+    const res = moveWithCollision(this, _v, world);
+    this.grounded = res.grounded;
+
+    const sweep = this.dashSweep;
+    if (sweep) {
+      for (const e of this.game.enemies.inRadius(this.chestPosition, sweep.radius)) {
+        if (sweep.hit.has(e)) continue;
+        sweep.hit.add(e);
+        this.game.combat.damageEnemy(e, sweep.damage, {
+          proc: sweep.proc ?? 1, source: sweep.source,
+          knockback: sweep.knockback ?? 14,
+          knockbackDir: this.dashDir.clone().setY(0.35).normalize(),
+        });
+        this.game.fx.impact(e.center, this.dashDir.clone().negate(), sweep.color ?? 0xffd24b, 1.5);
+      }
+      this.game.fx.glow(this.chestPosition, { color: sweep.color ?? 0xffd24b, size: 1.5, life: 0.12, grow: 0.5 });
+    }
+    if (this.dashTime <= 0) {
+      this.velocity.x = this.dashDir.x * this.dashSpeed * 0.42;
+      this.velocity.z = this.dashDir.z * this.dashSpeed * 0.42;
+      this.dashSweep = null;
+    }
+    this._updateAim(world);
+    this._updateModel(dt);
+  }
+
+  /**
+   * Reels the player toward an anchor point.
+   *
+   * Momentum is preserved on release rather than zeroed — that carried speed is
+   * exactly what Unloader's fist spends, so the grapple and the punch are one
+   * combo rather than two abilities.
+   */
+  startGrapple(anchor, { pullSpeed = 40, enemy = null } = {}) {
+    this.grapple = { anchor: anchor.clone(), time: 0, pullSpeed, enemy };
+    this.jumpsUsed = 0;
+  }
+
+  _tickGrapple(dt, world) {
+    const gr = this.grapple;
+    gr.time += dt;
+
+    // Follow a live target so the line does not anchor to thin air.
+    if (gr.enemy && !gr.enemy.dead) gr.anchor.copy(gr.enemy.center);
+
+    _v.copy(gr.anchor).sub(this.chestPosition);
+    const dist = _v.length();
+    _v.divideScalar(Math.max(dist, 0.001));
+
+    this.velocity.copy(_v).multiplyScalar(gr.pullSpeed);
+    _v2.copy(this.velocity).multiplyScalar(dt);
+    const res = moveWithCollision(this, _v2, world);
+    this.grounded = res.grounded;
+
+    this.game.fx.beam(this.chestPosition, gr.anchor, 0xffd24b, 0.06, 0.05);
+    if (this.game.frame % 3 === 0) {
+      this.game.fx.spawnParticle(this.chestPosition, new THREE.Vector3(0, 0, 0),
+        { color: 0xffd24b, size: 0.11, life: 0.2, gravity: 0, drag: 1 });
+    }
+
+    // Release on arrival, on a wall, or if the line has run too long.
+    if (dist < 3.0 || gr.time > 1.6 || (res.hitWall && gr.time > 0.12)) {
+      this.endGrapple();
+    }
+    this._updateAim(world);
+    this._updateModel(dt);
+  }
+
+  endGrapple() {
+    if (!this.grapple) return;
+    // Keep most of the speed — this is the input to Overcharged Fist.
+    this.velocity.multiplyScalar(0.78);
+    this.velocity.y = Math.max(this.velocity.y, 3);
+    this.grapple = null;
+    this.game.fx.ring(this.position, 0.4, 3, 0xffd24b, 0.3, 0.7);
+  }
+
+  /** Bulwark's shove: a short forward charge that damages what it hits. */
+  startShieldCharge({ speed = 30, duration = 0.42, damage = 0, radius = 3.2, color = 0x6fd0ff }) {
+    const dir = new THREE.Vector3(Math.sin(this.camYaw), 0, Math.cos(this.camYaw));
+    this.shieldCharge = { dir, time: duration, speed, damage, radius, color, hit: new Set() };
+    this.game.fx.ring(this.position, 0.4, 3.4, color, 0.35, 0.8);
+  }
+
+  _tickShieldCharge(dt, world) {
+    const sc = this.shieldCharge;
+    sc.time -= dt;
+
+    _v.copy(sc.dir).multiplyScalar(sc.speed * dt);
+    _v.y = this.velocity.y * dt * 0.3;
+    const res = moveWithCollision(this, _v, world);
+    this.grounded = res.grounded;
+
+    for (const e of this.game.enemies.inRadius(this.chestPosition, sc.radius)) {
+      if (sc.hit.has(e)) continue;
+      sc.hit.add(e);
+      this.game.combat.damageEnemy(e, sc.damage, {
+        proc: 1, source: 'Shield Charge',
+        knockback: 18, knockbackDir: sc.dir.clone().setY(0.35).normalize(),
+      });
+    }
+    this.game.fx.glow(this.chestPosition, { color: sc.color, size: 1.6, life: 0.12, grow: 0.4 });
+
+    if (sc.time <= 0 || (res.hitWall && sc.time < 0.3)) {
+      this.velocity.x = sc.dir.x * sc.speed * 0.3;
+      this.velocity.z = sc.dir.z * sc.speed * 0.3;
+      this.shieldCharge = null;
+    }
+    this._updateAim(world);
+    this._updateModel(dt);
+  }
+
+  /** Resolves the world point under the crosshair and the muzzle transform. */
+  _updateAim(world) {
+    const cam = this.game.engine.camera;
+    cam.getWorldDirection(_camDir);
+    const origin = cam.position;
+    this.chestPosition.set(this.position.x, this.position.y + PLAYER.eyeHeight * 0.82, this.position.z);
+
+    // The aim point must always land well in FRONT of the player, measured along
+    // the camera ray rather than from the camera. Using the camera's own distance
+    // meant that when the camera pulled in close to avoid geometry, the crosshair
+    // resolved almost on top of the player and the muzzle-to-aim direction became
+    // degenerate — which is how the gun ended up pointing at the floor.
+    const toPlayer = _v.copy(this.chestPosition).sub(origin);
+    const tPlayer = Math.max(0, toPlayer.dot(_camDir));
+    const minDist = tPlayer + 5;
+
+    const hit = raycastWorld(origin, _camDir, 300, world);
+    const enemyHit = this.game.enemies.raycast(origin, _camDir, 300);
+    const dist = Math.min(hit ? hit.distance : 300, enemyHit ? enemyHit.distance : 300);
+    this.aimPoint.copy(origin).addScaledVector(_camDir, Math.max(dist, minDist));
+  }
+
+  /**
+   * Reads the muzzle transform out of the posed model.
+   *
+   * Deliberately called *after* the rig has run: reading it before meant every
+   * shot left from where the muzzle was last frame, which at a full sprint is a
+   * hand's width behind the gun.
+   */
+  _readMuzzle() {
+    if (this.model.userData.muzzle) {
+      this.model.userData.muzzle.getWorldPosition(this.muzzlePosition);
+    } else {
+      this.muzzlePosition.copy(this.chestPosition);
+    }
+  }
+
+  /** Direction from the muzzle to the aim point — what weapons actually fire along. */
+  aimDirection(out = new THREE.Vector3()) {
+    return out.copy(this.aimPoint).sub(this.muzzlePosition).normalize();
+  }
+
+  addRecoil(amount) { rigRecoil(this.rig, amount * 0.02); }
+
+  /** Call after moving the player instantly so the camera does not sweep the level. */
+  snapCamera() { this._snapCamera = true; this.camDistance = CAMERA.distance; }
+
+  applyImpulse(vec) {
+    this.velocity.add(vec);
+    this.grounded = false;
+  }
+
+  // ------------------------------------------------------------------ visuals
+  /**
+   * Decides whether the weapon is up, then hands the body to the shared rig.
+   *
+   * "Up" is deliberately generous: any intent to shoot, aiming, recent combat, or
+   * an enemy anywhere nearby. Out in the open with nothing to kill the weapon
+   * drops to a low carry and the arms swing with the walk, which is most of what
+   * makes the character read as alive rather than posed.
+   */
+  _weaponUp(input) {
+    if (this.game.combat?.firing || this.game.combat?.beamActive) return true;
+    if (this.aiming || this.combatTimer > 0 || this.grapple || this.shieldCharge) return true;
+    if (input && (input.actionDown('primary') || input.actionDown('secondary'))) return true;
+    // Scanning for company is cheap but not free — a few times a second is plenty.
+    if (this.game.frame % 12 === 0) {
+      this._enemyNear = !!this.game.enemies?.nearest(this.position, 34, 1).length;
+    }
+    return !!this._enemyNear;
+  }
+
+  _updateModel(dt, input) {
+    if (input !== undefined) this._lastInput = input;
+    updateRig(this.model, this.rig, dt, {
+      position: this.position,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      lookYaw: this.camYaw,
+      velocity: this.velocity,
+      speed: this.speedXZ,
+      moveSpeed: this.stats.moveSpeed,
+      grounded: this.grounded,
+      aiming: this.aiming,
+      firing: !!this.game.combat?.firing,
+      weaponUp: this.dead ? false : this._weaponUp(this._lastInput),
+      dead: this.dead,
+      grapple: !!this.grapple,
+      cloaked: this.buffs.has('cloak'),
+      aimPoint: this.aimPoint,
+    });
+    this.modelYaw = this.rig.modelYaw;
+    this._readMuzzle();
+  }
+
+  /**
+   * Third-person camera with obstruction pull-in.
+   *
+   * The old version cast one thin ray from the pivot and trusted it. The pivot
+   * is offset a metre over the right shoulder, so that ray ran *beside* every
+   * tree trunk in the game rather than into it — measured: standing directly
+   * behind a trunk, the boom stayed at its full 7m and put the camera inside
+   * the tree, because the ray passed 0.66m clear of a 0.77m-wide box. Foliage
+   * was worse: a canopy is five times the width of its trunk and has no
+   * collider at all, since you are meant to be able to walk under it.
+   *
+   * So: probe with a bundle of rays across the camera's own width, test the
+   * canopy volumes the arena keeps for exactly this, and keep the camera
+   * *on* the boom at all times — smoothing the pivot rather than the camera
+   * position, so it can never lerp through the geometry we just avoided.
+   */
+  updateCamera(dt, world, aiming) {
+    const cam = this.game.engine.camera;
+    this.aimBlend = damp(this.aimBlend, aiming ? 1 : 0, 12, dt);
+
+    const dist = THREE.MathUtils.lerp(CAMERA.distance, CAMERA.aimDistance, this.aimBlend);
+    const fov = THREE.MathUtils.lerp(CAMERA.fov, CAMERA.aimFov, this.aimBlend);
+    if (Math.abs(cam.fov - fov) > 0.01) { cam.fov = fov; cam.updateProjectionMatrix(); }
+
+    /* Pitch moves the pivot as well as the boom.
+     *
+     * A boom is a rigid arm: swing it up and the camera goes *down*, and on a
+     * character standing on the ground that means straight into the floor. The
+     * old code clamped the camera height afterwards, which took it off the boom
+     * entirely — the arm was still pointing one way and the camera was lying on
+     * the ground pointing another, so looking up simply stopped working.
+     * Raising the pivot as the pitch climbs buys the arm the room it needs, and
+     * the shortening below covers whatever is left.
+     */
+    const up = clamp01(this.camPitch / CAMERA.maxPitch);
+    const down = clamp01(this.camPitch / CAMERA.minPitch);
+    this.camLift = damp(this.camLift, up * CAMERA.pitchLift - down * CAMERA.pitchDrop, 10, dt);
+
+    // Ideal pivot: head height, offset over the player's right shoulder.
+    const shoulder = THREE.MathUtils.lerp(CAMERA.shoulder, CAMERA.shoulder * 1.25, this.aimBlend);
+    _camWant.set(
+      this.position.x - Math.cos(this.camYaw) * shoulder,
+      this.position.y + CAMERA.height + PLAYER.eyeHeight * 0.35 + this.camLift,
+      this.position.z + Math.sin(this.camYaw) * shoulder,
+    );
+
+    // Smoothing lives on the pivot, not on the camera. Lerping the camera
+    // position toward a validated spot lets it cut the corner through whatever
+    // we just moved it out of; lerping the pivot keeps it on the boom.
+    const pivot = this._camTarget;
+    if (this._snapCamera) pivot.copy(_camWant);
+    else pivot.lerp(_camWant, 1 - Math.exp(-CAMERA.smoothing * dt));
+
+    // Forward matches the movement basis (yaw 0 faces +Z), so the camera sits
+    // behind the player and the crosshair agrees with where the camera looks.
+    _camBack.set(
+      -Math.sin(this.camYaw) * Math.cos(this.camPitch),
+      -Math.sin(this.camPitch),
+      -Math.cos(this.camYaw) * Math.cos(this.camPitch),
+    ).normalize();
+
+    // The boom hangs off a pivot a metre to the side of the character, so a
+    // clear boom is not the same thing as a clear view. Find the longest boom
+    // that both keeps the camera out of geometry and leaves the character
+    // visible — the second condition is the one the player actually notices.
+    _camChest.set(this.position.x, this.position.y + 1.1, this.position.z);
+    // Everything feeding the target distance is a pure function of the world
+    // and the pose — never of the current distance. Feeding the previous frame
+    // distance back in is what made the camera pump in and out on the spot.
+    const groundLimit = this._groundLimit(pivot, _camBack, dist, world);
+    const probed = Math.min(groundLimit, this._probeBoom(pivot, _camBack, dist, world));
+    const want = this._resolveBoom(pivot, probed, world);
+
+    // Pull in the instant something is in the way; ease back out afterwards, or
+    // stepping out from behind a pillar snaps the whole world backwards.
+    this.camDistance = want < this.camDistance
+      ? want
+      : damp(this.camDistance, want, 6, dt);
+    // The floor here is deliberately below CAMERA.minDistance: on a steep look
+    // up, or with a rise directly behind you, the only legal boom really is a
+    // very short one, and clamping back up to the nominal minimum would put the
+    // camera underground again — which is the bug this whole path exists for.
+    this.camDistance = clamp(this.camDistance, 0.45, dist);
+    this._placeBoom(pivot, this.camDistance, world);
+
+    cam.position.copy(_camPos);
+    this._snapCamera = false;
+    cam.lookAt(pivot.x, pivot.y + 0.12, pivot.z);
+  }
+
+  /**
+   * Longest boom that keeps the camera above the terrain under it.
+   *
+   * This is the whole of the "cannot aim up" bug. The arm swings down as the
+   * pitch swings up, so past about forty degrees the far end of it is below the
+   * ground — and on a level with hills, "the ground" is not a plane you can
+   * solve for in closed form. Marching the arm and stopping where it would go
+   * under is exact enough, and costs eight height lookups.
+   */
+  _groundLimit(pivot, back, maxDist, world) {
+    if (back.y > -0.02) return maxDist;      // level or rising: nothing to hit
+    const steps = 8;
+    for (let i = 1; i <= steps; i++) {
+      const d = (i / steps) * maxDist;
+      const x = pivot.x + back.x * d;
+      const y = pivot.y + back.y * d;
+      const z = pivot.z + back.z * d;
+      // Terrain only. Asking for the highest *solid* surface would count the
+      // roof of the building the camera is trying to see past, and the boom
+      // would hop up onto it — which is the exact bug the old flat-plane lift
+      // was written to avoid. Structures shorten the boom via the probe; the
+      // ground is what limits how far it can swing.
+      const floor = world.terrainHeightAt ? world.terrainHeightAt(x, z) : 0;
+      if (y >= floor + CAMERA.groundClearance) continue;
+      // Solve the crossing on this segment rather than snapping back to the
+      // last clean sample, or the camera visibly steps as you sweep the mouse.
+      const prev = ((i - 1) / steps) * maxDist;
+      const py = pivot.y + back.y * prev;
+      const denom = py - y;
+      const t = denom > 1e-5 ? (py - (floor + CAMERA.groundClearance)) / denom : 0;
+      return Math.max(0.4, prev + clamp01(t) * (d - prev));
+    }
+    return maxDist;
+  }
+
+  /**
+   * Puts `_camPos` on the boom at `distance`, kept above whatever is beneath it.
+   *
+   * The lift here is a backstop, not the mechanism: `_groundLimit` has already
+   * shortened the arm so that it almost never fires. It exists for the one case
+   * the march cannot fix — a boom so short that even at the minimum length the
+   * camera is inside a rise.
+   */
+  _placeBoom(pivot, distance, world) {
+    _camPos.copy(pivot).addScaledVector(_camBack, distance);
+    const floor = world && world.terrainHeightAt
+      ? world.terrainHeightAt(_camPos.x, _camPos.z)
+      : 0;
+    const min = floor + CAMERA.groundClearance * 0.6;
+    if (_camPos.y < min) _camPos.y = min;
+  }
+
+  /**
+   * Longest boom no greater than `distance` that keeps the camera out of
+   * geometry and the character in view. Leaves `_camPos` at the answer.
+   */
+  _resolveBoom(pivot, distance, world) {
+    let d = distance;
+    for (let i = 0; i < 6; i++) {
+      this._placeBoom(pivot, d, world);
+      if (!world.isInsideSolid(_camPos.x, _camPos.y, _camPos.z, 0.3)
+        && this._sightClear(_camPos, _camChest, world)) break;
+      if (d <= CAMERA.minDistance) break;
+      d = Math.max(CAMERA.minDistance, d * 0.72);
+    }
+    return d;
+  }
+
+  /**
+   * Nearest obstruction along the boom, probed across the camera own width.
+   *
+   * Five parallel rays — centre plus four at the collision radius — is enough
+   * that nothing as narrow as a trunk or a column can thread between them.
+   */
+  _probeBoom(pivot, back, maxDist, world) {
+    const reach = maxDist + CAMERA.collisionPad;
+    // A basis across the boom. Near-vertical booms need a different seed axis
+    // or the cross product collapses.
+    _camRight.set(-back.z, 0, back.x);
+    if (_camRight.lengthSq() < 1e-6) _camRight.set(1, 0, 0);
+    _camRight.normalize();
+    _camUp.crossVectors(_camRight, back).normalize();
+
+    let best = reach;
+    const r = CAMERA.collisionRadius;
+    const cast = (origin) => {
+      const hit = raycastWorld(origin, back, best, world);
+      // Terrain is handled by the boom march instead. Shortening for it here as
+      // well would double-count the same constraint and make the camera jitter
+      // wherever the ground is close.
+      if (hit && !hit.ground && hit.distance < best) best = hit.distance;
+      const soft = raycastBoxes(origin, back, best, world.cameraBlockers);
+      if (soft !== null && soft < best) best = soft;
+    };
+    for (const [ox, oy] of BOOM_PROBES) {
+      cast(_camProbe.copy(pivot).addScaledVector(_camRight, ox * r).addScaledVector(_camUp, oy * r));
+    }
+    // Also probe from the body itself. The pivot sits a metre to the side, so a
+    // boom that is clear from the pivot can still have a trunk squarely between
+    // the camera and the character — which is the case you actually notice.
+    for (const ox of [0, 1, -1]) {
+      cast(_camProbe.copy(_camChest).addScaledVector(_camRight, ox * r));
+    }
+    return clamp(best - CAMERA.collisionPad, CAMERA.minDistance, maxDist);
+  }
+
+  /** Is there anything between the camera and the character's chest? */
+  _sightClear(from, chest, world) {
+    _camSight.copy(chest).sub(from);
+    const len = _camSight.length();
+    if (len < 0.5) return true;
+    _camSight.divideScalar(len);
+    const reach = len - 0.4;
+    const hit = raycastWorld(from, _camSight, reach, world);
+    // The ground plane and the arena wall are never between you and yourself.
+    if (hit && !hit.ground && !hit.wall) return false;
+    return raycastBoxes(from, _camSight, reach, world.cameraBlockers) === null;
+  }
+}
